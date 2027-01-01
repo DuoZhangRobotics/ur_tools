@@ -1,4 +1,4 @@
-"""Boards and default settings. Everything here can be overridden on the command line of calibrate.py."""
+"""Boards and default settings. Use --board and --square to select a measured print."""
 
 # squares = (columns, rows), lengths in metres. Measure the printed squares with calipers: an error in `square`
 # goes straight into the calibrated camera position.
@@ -11,6 +11,7 @@ BOARDS = {
 }
 DEFAULT_BOARD = "7x5_40mm"
 
+MIN_AXIS_RMS_DEG = 1.0  # minimum angular variation of the least-excited TCP axis
 MIN_CORNERS = 6        # images with fewer detected corners are not used
 MIN_FRAMES = 10        # fewer usable images than this: warning
 

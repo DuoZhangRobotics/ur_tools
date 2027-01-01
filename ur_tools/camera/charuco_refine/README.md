@@ -11,7 +11,7 @@ Separate from the older `calibrate_eye_to_hand.py` / `calibrate_eye_in_hand.py`,
 
 ## Use
 
-Run from the repository root (`pip install -e .`; the ZED also needs the ZED SDK with `pyzed`).
+Run `pip install -e .` from the repository root. ZED capture also needs the ZED SDK with `pyzed`.
 
 ```bash
 M="python -m ur_tools.camera.charuco_refine.calibrate"
@@ -31,6 +31,11 @@ $M --from_session calibration_results/charuco_zed_... --square 0.0399
 - Camera on the arm, board fixed: add `--eye_in_hand`.
 - Move the arm by hand in freedrive instead: add `--manual`.
 - Boards, motion range and speed are in `config.py`.
+- Use `--square` in metres for a scaled print. The preview, capture, and replay commands all
+  apply the same scale to the markers. Replay uses the saved measurement unless you override
+  it or select another board.
+- Tilt the TCP about at least two independent axes. A large sweep about a single axis leaves
+  the camera and board offsets along that axis indistinguishable.
 
 **Safety:** there is no confirmation before the robot moves. Targets are checked for the robot's safety limits and reachability, not for collisions with the table, the
 board, cables or the camera. Keep the e-stop within reach, or use `--manual`.
@@ -44,12 +49,30 @@ board, cables or the camera. Keep the e-stop within reach, or use `--manual`.
 - `result.json`: errors, board mounting pose, per-image error.
 - `session.json`, `images/`: raw data for solving again.
 
-The held-out error (each image scored by a calibration that did not use it) is the number to trust. A fit error above
-about 1 px usually means that the board is bent, loosely mounted, still shaking, or that the square length is wrong.
+If an image write or the return to the starting pose fails, collection reports the failure
+and stops before solving. The session file retains the successfully saved captures for replay.
+
+## Reading the result
+
+With at least ten usable images, five-fold validation scores each image on a fit trained
+on other images. The millimetre values approximate the lateral size of the pixel residual
+at the board depth. Even a small residual can accompany a large camera position error.
+
+- `axis_excitation_deg` measures how much the least-varying tool direction moves. The solver
+  uses the arcsine of its RMS deviation from the mean direction. Fits below 1 degree,
+  including individual validation folds, need more tilt about an independent axis.
+- `scaled_jacobian_condition` is the ratio of largest to smallest singular value of the
+  column-normalized refinement Jacobian. Larger values indicate weaker observability.
+  The solver rejects rank-deficient fits.
+- `camera_translation_std_mm` and `board_translation_std_mm` estimate local XYZ standard
+  errors in each output frame from the residuals and robust fit Jacobian. They assume
+  independent corner noise and fixed intrinsics, board dimensions, and TCP readings.
+  Systematic errors in those inputs require separate checks.
 
 The end-effector pose is the TCP pose reported by the controller: do not change the TCP setting between calibration and
 use when the camera is on the arm.
 
 ## Tests
 
-`python -m pytest ur_tools/camera/charuco_refine` (synthetic data, no hardware).
+Run `python -m pytest tests/test_charuco_refine.py` for the offline calibration tests.
+The default `python -m pytest` command includes them.

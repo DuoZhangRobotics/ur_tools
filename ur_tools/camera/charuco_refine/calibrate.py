@@ -4,6 +4,8 @@
     python -m ur_tools.camera.charuco_refine.calibrate --camera zed --ip ROBOT_IP              # starts moving at once
     python -m ur_tools.camera.charuco_refine.calibrate --from_session calibration_results/...  # solve again, offline
 """
+from __future__ import annotations
+
 import argparse
 import json
 import time
@@ -15,7 +17,7 @@ import numpy as np
 from ur_tools.camera.charuco_refine import config as C
 from ur_tools.camera.charuco_refine.cameras import open_camera
 from ur_tools.camera.charuco_refine.solver import (Board, Observation, T_to_vec, board_pose, errors, held_out_errors,
-                                                   make_T, orientation_spread_deg, solve, vec_to_T)
+                                                   make_T, orientation_spread_deg, solve_with_diagnostics, vec_to_T)
 
 
 def make_targets(start, rot_deg, seed):
@@ -32,6 +34,22 @@ def make_targets(start, rot_deg, seed):
     return out
 
 
+def board_spec(name: str, square: float | None) -> dict:
+    """Apply a measured print scale to both square and marker lengths."""
+    spec = dict(C.BOARDS[name])
+    if square is not None:
+        if not np.isfinite(square) or square <= 0:
+            raise ValueError("Square length must be positive and finite in metres")
+        spec.update(square=square, marker=spec["marker"] * square / spec["square"])
+    return spec
+
+
+def save_image(path: str | Path, image: np.ndarray) -> None:
+    """Require a successful write before reporting or recording an image."""
+    if not cv2.imwrite(str(path), image):
+        raise OSError(f"Failed to save calibration image {path}")
+
+
 def check(cam, board, out="charuco_check.jpg"):
     img = cam.grab()
     ids, px = board.detect(img)
@@ -41,7 +59,7 @@ def check(cam, board, out="charuco_check.jpg"):
     T = board_pose(board.points[ids], px, cam.K, cam.dist) if len(ids) >= C.MIN_CORNERS else None
     if T is not None:
         print(f"distance to the board: {np.linalg.norm(T[:3, 3]):.3f} m")
-    cv2.imwrite(out, img)
+    save_image(out, img)
     print(f"saved {out}")
 
 
@@ -73,13 +91,24 @@ def collect(args, cam, board, out):
             print("  robot did not stand still: image skipped")
             return
         name = f"images/{len(session['captures']):03d}.png"
-        cv2.imwrite(str(out / name), img)
+        save_image(out / name, img)
         session["captures"].append(dict(image=name, tcp_pose=tcp, joints=q0.tolist()))
-        (out / "session.json").write_text(json.dumps(session, indent=1))    # kept up to date: a stop loses nothing
+        pending = out / "session.json.tmp"
+        pending.write_text(json.dumps(session, indent=1))
+        pending.replace(out / "session.json")
         print(f"  {name}: {len(board.detect(img)[0])} corners")
 
-    def stopped():
-        return rtde_r.isProtectiveStopped() or rtde_r.isEmergencyStopped()
+    def require_running(stage: str) -> None:
+        """Report a controller stop even if the blocking move returned success."""
+        if rtde_r.isProtectiveStopped() or rtde_r.isEmergencyStopped():
+            raise RuntimeError(f"{stage}: robot in protective or emergency stop")
+
+    def move(target: list[float], stage: str) -> bool:
+        """Check controller feedback on both sides of every automatic move."""
+        require_running(stage)
+        reached = rtde_c.moveL(target, C.TOOL_VEL, C.TOOL_ACC)
+        require_running(stage)
+        return reached
 
     rtde_c = RTDEControlInterface(args.ip)
     try:
@@ -97,15 +126,13 @@ def collect(args, cam, board, out):
                 if not (rtde_c.isPoseWithinSafetyLimits(t) and rtde_c.getInverseKinematicsHasSolution(t)):
                     print("  not reachable, skipped")
                     continue
-                reached = rtde_c.moveL(t, C.TOOL_VEL, C.TOOL_ACC)
-                if stopped():
-                    raise RuntimeError("the robot is in protective or emergency stop")
-                if reached:
+                if move(t, f"target {i + 1}"):
                     capture()
                 else:
                     print("  target not reached, skipped")
             print("back to the start pose")
-            rtde_c.moveL(start, C.TOOL_VEL, C.TOOL_ACC)
+            if not move(start, "return to start"):
+                raise RuntimeError("Return to start failed; calibration images saved so far are available for replay")
     finally:
         if args.manual:
             rtde_c.endTeachMode()
@@ -117,13 +144,16 @@ def solve_session(out, board_name=None, square=None):
     s = json.loads((out / "session.json").read_text())
     K, dist, e2h = np.array(s["K"]), np.array(s["dist"]), not s["eye_in_hand"]
     name = board_name or s["board"]
-    spec = dict(C.BOARDS[name])
-    square = square or (s.get("square") if name == s["board"] else None)
-    if square:          # measured square length; the marker scales with the print
-        spec.update(square=square, marker=spec["marker"] * square / spec["square"])
+    if square is None and name == s["board"]:
+        square = s.get("square")
+    spec = board_spec(name, square)
     board, obs = Board(**spec), []
     for c in s["captures"]:
-        ids, px = board.detect(cv2.imread(str(out / c["image"])))
+        image_path = out / c["image"]
+        image = cv2.imread(str(image_path))
+        if image is None:
+            raise OSError(f"Cannot read calibration image {image_path}")
+        ids, px = board.detect(image)
         T = board_pose(board.points[ids], px, K, dist) if len(ids) >= C.MIN_CORNERS else None
         if T is None:
             print(f"{c['image']}: {len(ids)} corners, not used")
@@ -133,7 +163,11 @@ def solve_session(out, board_name=None, square=None):
     if len(obs) < C.MIN_FRAMES:
         print(f"WARNING: fewer than {C.MIN_FRAMES} usable images")
 
-    cam_pose, brd_pose = solve(obs, K, dist, e2h)
+    cam_pose, brd_pose, diagnostics = solve_with_diagnostics(obs, K, dist, e2h)
+    print(f"axis excitation: {diagnostics['axis_excitation_deg']:.2f} deg, "
+          f"scaled Jacobian condition: {diagnostics['scaled_jacobian_condition']:.1f}")
+    print("camera translation standard errors [mm, XYZ]:",
+          np.round(diagnostics["camera_translation_std_mm"], 3))
     px, mm = errors(cam_pose, brd_pose, obs, K, dist, e2h)
     spread = orientation_spread_deg(obs)
     print(f"fit error:      {px.mean():.2f} px / {mm.mean():.2f} mm (worst image {obs[px.argmax()].name}: {px.max():.2f} px)")
@@ -152,7 +186,8 @@ def solve_session(out, board_name=None, square=None):
         label: cam_pose.tolist(), "board2ee" if e2h else "board2base": brd_pose.tolist(), "board": name,
         "square_m": spec["square"], "fit_px": float(px.mean()), "fit_mm": float(mm.mean()), "held_out_px": hpx,
         "held_out_mm": hmm, "orientation_spread_deg": float(spread),
-        "per_image_px": {o.name: float(e) for o, e in zip(obs, px)}}, indent=1))
+        **diagnostics, "per_image_px": {o.name: float(e) for o, e in zip(obs, px)}},
+        indent=1, allow_nan=False))
     print(f"{label}:\n{np.array2string(cam_pose, precision=5, suppress_small=True)}\nsaved to {out}")
     return cam_pose
 
@@ -182,7 +217,7 @@ def main():
     if not args.camera or not (args.check or args.ip):
         ap.error("--camera is required, and --ip unless --check is used")
     args.board = args.board or C.DEFAULT_BOARD
-    board = Board(**C.BOARDS[args.board])
+    board = Board(**board_spec(args.board, args.square))
     cam = open_camera(args.camera, args.serial, args.resolution, args.fps)
     out = Path(args.out) / f"charuco_{args.camera}_{time.strftime('%Y%m%d_%H%M%S')}"
     try:
