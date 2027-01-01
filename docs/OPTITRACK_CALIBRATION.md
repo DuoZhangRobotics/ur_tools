@@ -227,18 +227,13 @@ Every fifth sample is held out during fitting. Acceptance requires:
 - Rotation RMS <= 1 degree
 - Rotation maximum <= 2 degrees
 
-The current accepted lab calibration is:
+The accepted lab calibration comes from `calibration_results/20260909T203043Z/calibration.yaml`.
+The five held-out poses had the following errors.
 
-```text
-calibration_results/20260830T075837Z/calibration.yaml
-```
-
-Its held-out metrics are:
-
-- Translation RMS: 0.309 mm
-- Translation maximum: 0.399 mm
-- Rotation RMS: 0.179 degrees
-- Rotation maximum: 0.235 degrees
+| Metric | RMS | Maximum |
+| --- | ---: | ---: |
+| Translation | 0.277 mm | 0.430 mm |
+| Rotation | 0.193 degrees | 0.304 degrees |
 
 The accepted runtime matrix is stored in:
 
